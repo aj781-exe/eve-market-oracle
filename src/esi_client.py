@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timezone
 import json
 from typing import Callable
 import httpx
@@ -14,11 +15,11 @@ from src.sde_manager import SDEManager
 
 class ESIMarketClient:
     """
-    High-throughput ESI Market Client:
-    - Concurrent orderbook pagination (concurrency=32) with ETag 304 caching
-    - Parallel secondary hub orderbook syncing
-    - Adaptive burst-capable history fetching (throttles only when ESI rate/error headers warn)
-    - Progressive UI callbacks so spreadsheets appear on screen within seconds
+    Optimized ESI Market Client:
+    - Tuned concurrency (14 workers) to stay under CCP ESI rate-limit burst thresholds
+    - Skips redundant http_cache disk writes for /orders/ pagination; uses batched ETag 304 caching for /history/
+    - Milestone-based UI refreshes so Pandas/Qt analytics don't rebuild mid-stream
+    - Balanced liquidity ranking (order activity + ISK depth) for 365-day history syncing
     """
 
     def __init__(
@@ -26,7 +27,7 @@ class ESIMarketClient:
         db: MarketDatabase,
         progress_cb: Callable[[str], None] | None = None,
         partial_ready_cb: Callable[[], None] | None = None,
-        concurrency: int = 32,
+        concurrency: int = 14,
     ) -> None:
         self.db = db
         self.progress_cb = progress_cb or (lambda msg: None)
@@ -43,6 +44,19 @@ class ESIMarketClient:
             "Accept": "application/json",
             "X-Compatibility-Date": ESI_COMPATIBILITY_DATE,
         }
+
+    def _purge_demo_history_if_present(self) -> None:
+        """Removes legacy or seeded demo history rows so real ESI history replaces them cleanly."""
+        needs_purge = (
+            self.db.get_meta("demo_history_seeded", "0") == "1"
+            or self.db.get_meta("purged_legacy_demo_hist_v1", "0") != "1"
+        )
+        if not needs_purge:
+            return
+
+        self.db.clear_market_history()
+        self.db.set_meta("demo_history_seeded", "0")
+        self.db.set_meta("purged_legacy_demo_hist_v1", "1")
 
     async def bootstrap_sde_if_needed(self) -> None:
         if self.db.has_inv_types():
@@ -65,12 +79,13 @@ class ESIMarketClient:
         for i in range(0, len(missing), 950):
             chunk = missing[i : i + 950]
             try:
-                resp = await client.post(
-                    url,
-                    json=chunk,
-                    headers=self._default_headers(),
-                    timeout=20.0,
-                )
+                async with self.semaphore:
+                    resp = await client.post(
+                        url,
+                        json=chunk,
+                        headers=self._default_headers(),
+                        timeout=20.0,
+                    )
                 if resp.status_code == 200:
                     for entry in resp.json():
                         if entry.get("category") == "inventory_type":
@@ -81,15 +96,21 @@ class ESIMarketClient:
         if resolved_rows:
             self.db.upsert_inv_types(resolved_rows)
 
-    async def _get_json_cached(
+    async def _get_json(
         self,
         client: httpx.AsyncClient,
         url: str,
         params: dict | None = None,
+        use_cache: bool = False,
         retries: int = 3,
-    ) -> tuple[dict | list, httpx.Headers]:
-        cache_key = f"{url}?{json.dumps(params or {}, sort_keys=True)}"
-        cached_etag, cached_payload = self.db.get_http_cache(cache_key)
+    ) -> tuple[dict | list, httpx.Headers, tuple[str, str | None, str | None, str] | None]:
+        cache_key = ""
+        cached_etag: str | None = None
+        cached_payload: str | None = None
+
+        if use_cache:
+            cache_key = f"{url}?{json.dumps(params or {}, sort_keys=True)}"
+            cached_etag, cached_payload = self.db.get_http_cache(cache_key)
 
         async with self.semaphore:
             for attempt in range(retries):
@@ -98,64 +119,66 @@ class ESIMarketClient:
                     await asyncio.sleep(self._throttle_until - loop_now)
 
                 req_headers = self._default_headers()
-                if cached_etag:
+                if use_cache and cached_etag:
                     req_headers["If-None-Match"] = cached_etag
 
                 try:
                     resp = await client.get(url, params=params, headers=req_headers, timeout=20.0)
 
-                    # Adaptive header-based rate-limit protection (no artificial sleep when bucket is healthy)
                     rl_remain = resp.headers.get("X-Ratelimit-Remaining")
-                    if rl_remain is not None and int(rl_remain) < 30:
-                        self._throttle_until = asyncio.get_running_loop().time() + 2.5
+                    if rl_remain is not None and int(rl_remain) < 20:
+                        self._throttle_until = asyncio.get_running_loop().time() + 1.5
 
                     err_remain = resp.headers.get("X-ESI-Error-Limit-Remain")
-                    if err_remain is not None and int(err_remain) < 25:
-                        reset_sec = float(resp.headers.get("X-ESI-Error-Limit-Reset", "10"))
+                    if err_remain is not None and int(err_remain) < 20:
+                        reset_sec = float(resp.headers.get("X-ESI-Error-Limit-Reset", "5"))
                         self._throttle_until = asyncio.get_running_loop().time() + reset_sec
 
-                    if resp.status_code == 304 and cached_payload:
-                        return json.loads(cached_payload), resp.headers
+                    if use_cache and resp.status_code == 304 and cached_payload:
+                        return json.loads(cached_payload), resp.headers, None
 
                     if resp.status_code in (420, 429):
-                        retry_after = float(resp.headers.get("Retry-After", 3 * (attempt + 1)))
+                        retry_after = float(resp.headers.get("Retry-After", 2.5 * (attempt + 1)))
                         self._throttle_until = asyncio.get_running_loop().time() + retry_after
                         await asyncio.sleep(retry_after)
                         continue
 
                     if resp.status_code in (502, 503, 504):
-                        await asyncio.sleep(0.8 * (attempt + 1))
+                        await asyncio.sleep(0.6 * (attempt + 1))
                         continue
 
                     resp.raise_for_status()
                     text_body = resp.text
-                    new_etag = resp.headers.get("ETag")
-                    expires = resp.headers.get("Expires")
-                    if new_etag:
-                        self.db.set_http_cache(cache_key, new_etag, expires, text_body)
-                    return json.loads(text_body), resp.headers
+                    cache_record: tuple[str, str | None, str | None, str] | None = None
+                    if use_cache:
+                        new_etag = resp.headers.get("ETag")
+                        if new_etag:
+                            cache_record = (cache_key, new_etag, resp.headers.get("Expires"), text_body)
+
+                    return json.loads(text_body), resp.headers, cache_record
 
                 except (httpx.RequestError, httpx.HTTPStatusError):
                     if attempt == retries - 1:
-                        if cached_payload:
-                            return json.loads(cached_payload), httpx.Headers()
+                        if use_cache and cached_payload:
+                            return json.loads(cached_payload), httpx.Headers(), None
                         raise
-                    await asyncio.sleep(0.6 * (attempt + 1))
-        return [], httpx.Headers()
+                    await asyncio.sleep(0.5 * (attempt + 1))
+
+        return [], httpx.Headers(), None
 
     async def fetch_region_orders(
         self, client: httpx.AsyncClient, region_id: int, label: str
     ) -> list[dict]:
         url = f"{ESI_BASE_URL}/markets/{region_id}/orders/"
-        first_data, headers = await self._get_json_cached(
-            client, url, params={"order_type": "all", "page": 1}
+        first_data, headers, _ = await self._get_json(
+            client, url, params={"order_type": "all", "page": 1}, use_cache=False
         )
         total_pages = int(headers.get("X-Pages", "1"))
         all_orders = list(first_data) if isinstance(first_data, list) else []
 
         if total_pages > 1:
             tasks = [
-                self._get_json_cached(client, url, params={"order_type": "all", "page": p})
+                self._get_json(client, url, params={"order_type": "all", "page": p}, use_cache=False)
                 for p in range(2, total_pages + 1)
             ]
             results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -178,43 +201,57 @@ class ESIMarketClient:
         pending = [tid for tid in type_ids if tid not in already_fresh]
 
         if not pending:
-            self._log(f"[{label}] Daily histories already cached for all {len(type_ids)} liquid items.")
+            self._log(f"[{label}] 365-day histories already cached for all {len(type_ids)} liquid items.")
             return
 
         url = f"{ESI_BASE_URL}/markets/{region_id}/history/"
-        self._log(f"[{label}] Burst-syncing daily history for {len(pending)} liquid items...")
+        self._log(f"[{label}] Syncing 365-day history for {len(pending)} active items...")
 
-        hist_sem = asyncio.Semaphore(20)
+        async def _fetch_one(
+            tid: int,
+        ) -> tuple[int, list[dict], tuple[str, str | None, str | None, str] | None]:
+            try:
+                data, _, cache_rec = await self._get_json(
+                    client, url, params={"type_id": tid}, use_cache=True
+                )
+                return tid, (data if isinstance(data, list) else []), cache_rec
+            except Exception:
+                return tid, [], None
 
-        async def _fetch_one(tid: int) -> tuple[int, list[dict]]:
-            async with hist_sem:
-                try:
-                    data, _ = await self._get_json_cached(client, url, params={"type_id": tid})
-                    return tid, data if isinstance(data, list) else []
-                except Exception:
-                    return tid, []
-
-        # Stream in batches of 40 so UI updates progressively on screen
-        batch_size = 40
+        batch_size = 60
         saved_total = 0
         for i in range(0, len(pending), batch_size):
             chunk = pending[i : i + batch_size]
             results = await asyncio.gather(*[_fetch_one(tid) for tid in chunk])
-            valid_batch = [(tid, entries[-180:]) for tid, entries in results if entries]
+
+            valid_batch: list[tuple[int, list[dict]]] = []
+            cache_batch: list[tuple[str, str | None, str | None, str]] = []
+            for tid, entries, cache_rec in results:
+                if entries:
+                    valid_batch.append((tid, entries[-365:]))
+                if cache_rec is not None:
+                    cache_batch.append(cache_rec)
+
+            if cache_batch:
+                self.db.set_http_cache_batch(cache_batch)
             if valid_batch:
                 self.db.upsert_history_batch(region_id, valid_batch)
                 saved_total += len(valid_batch)
-                self._log(f"[{label}] Streamed history for {saved_total}/{len(pending)} items...")
-                self.partial_ready_cb()
+                self._log(f"[{label}] Streamed 365d history for {saved_total}/{len(pending)} items...")
+
+        if saved_total > 0:
+            self.partial_ready_cb()
 
     async def sync_market_suite(
         self,
         primary_region_id: int,
         secondary_region_ids: list[int],
         patch_type_ids: list[int],
-        max_history_items: int = 120,
+        max_history_items: int = 240,
     ) -> None:
-        limits = httpx.Limits(max_connections=40, max_keepalive_connections=25)
+        self._purge_demo_history_if_present()
+
+        limits = httpx.Limits(max_connections=20, max_keepalive_connections=15)
         async with httpx.AsyncClient(
             headers=self._default_headers(),
             follow_redirects=True,
@@ -222,16 +259,19 @@ class ESIMarketClient:
         ) as client:
             await self.bootstrap_sde_if_needed()
 
-            # Step 1: Fetch primary hub first and immediately render on screen!
             self._log(f"Fetching primary hub orderbook (Region {primary_region_id})...")
             primary_orders = await self.fetch_region_orders(
                 client, primary_region_id, f"Primary {primary_region_id}"
             )
+            self.db.set_meta("has_live_esi_data", "1")
+            self.db.set_meta(
+                "last_esi_sync_utc", datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            )
+
             all_seen_types = {int(o["type_id"]) for o in primary_orders}
             await self.resolve_missing_type_names_via_esi(client, all_seen_types)
             self.partial_ready_cb()
 
-            # Step 2: Fetch all secondary hubs in parallel and immediately update Regional Arbitrage!
             other_regions = [r for r in secondary_region_ids if r != primary_region_id]
             if other_regions:
                 self._log(f"Fetching {len(other_regions)} secondary trade hubs in parallel...")
@@ -245,20 +285,24 @@ class ESIMarketClient:
                 await self.resolve_missing_type_names_via_esi(client, all_seen_types)
                 self.partial_ready_cb()
 
-            # Step 3: Rank two-sided liquid items by ISK book depth & burst-stream histories
             isk_by_type: dict[int, float] = {}
+            order_count_by_type: dict[int, int] = {}
             buy_types: set[int] = set()
             sell_types: set[int] = set()
             for o in primary_orders:
-                tid = o["type_id"]
+                tid = int(o["type_id"])
                 isk_by_type[tid] = isk_by_type.get(tid, 0.0) + (o["price"] * o["volume_remain"])
+                order_count_by_type[tid] = order_count_by_type.get(tid, 0) + 1
                 if o["is_buy_order"]:
                     buy_types.add(tid)
                 else:
                     sell_types.add(tid)
 
             two_sided = list(buy_types & sell_types)
-            two_sided.sort(key=lambda t: isk_by_type.get(t, 0.0), reverse=True)
+            two_sided.sort(
+                key=lambda t: (order_count_by_type.get(t, 1) ** 1.35) * (isk_by_type.get(t, 1.0) ** 0.35),
+                reverse=True,
+            )
 
             candidates = list(dict.fromkeys(patch_type_ids + two_sided[:max_history_items]))
             await self.fetch_histories_streamed(

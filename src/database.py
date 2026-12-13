@@ -1,54 +1,59 @@
-from contextlib import contextmanager
-from datetime import datetime, timezone
-import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterable, Iterator
+import sqlite3
+import threading
+from typing import Iterable
 import pandas as pd
 
 
 class MarketDatabase:
-    def __init__(self, db_path: Path) -> None:
-        self.db_path = db_path
+    def __init__(self, db_path: Path | str) -> None:
+        self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=30.0)
+        self.conn.row_factory = sqlite3.Row
+        self._type_name_col = "type_name"
+        self._cache_key_col = "cache_key"
+        with self._lock:
+            self.conn.execute("PRAGMA journal_mode=WAL;")
+            self.conn.execute("PRAGMA synchronous=NORMAL;")
+            self.conn.execute("PRAGMA temp_store=MEMORY;")
+            self.conn.execute("PRAGMA cache_size=-65536;")
+            self.conn.execute("PRAGMA busy_timeout=10000;")
 
-    @contextmanager
-    def connect(self) -> Iterator[sqlite3.Connection]:
-        """Opens a SQLite connection, commits on success, rolls back on error, and always closes."""
-        conn = sqlite3.connect(self.db_path, timeout=30.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        try:
-            yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+    def _get_table_columns(self, table_name: str) -> set[str]:
+        rows = self.conn.execute(f"PRAGMA table_info({table_name});").fetchall()
+        return {str(r["name"]) for r in rows}
 
-    def checkpoint(self) -> None:
-        """Flushes WAL transactions directly into the main SQLite file on disk."""
-        with self.connect() as conn:
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+    def _ensure_column(self, table_name: str, col_name: str, col_def: str) -> None:
+        cols = self._get_table_columns(table_name)
+        if col_name not in cols:
+            self.conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def};")
 
     def initialize(self) -> None:
-        with self.connect() as conn:
-            conn.executescript(
+        with self._lock, self.conn:
+            self.conn.executescript(
                 """
-                CREATE TABLE IF NOT EXISTS app_metadata (
+                CREATE TABLE IF NOT EXISTS meta (
                     key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
+                    value TEXT
                 );
 
                 CREATE TABLE IF NOT EXISTS inv_types (
                     type_id INTEGER PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    volume REAL DEFAULT 0.01,
-                    market_group_id INTEGER
+                    type_name TEXT NOT NULL,
+                    volume REAL DEFAULT 1.0,
+                    group_id INTEGER
                 );
 
-                CREATE INDEX IF NOT EXISTS idx_inv_types_name ON inv_types(name);
+                CREATE TABLE IF NOT EXISTS http_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    etag TEXT,
+                    expires TEXT,
+                    payload TEXT,
+                    updated_at TEXT
+                );
 
                 CREATE TABLE IF NOT EXISTS market_orders (
                     order_id INTEGER PRIMARY KEY,
@@ -58,13 +63,12 @@ class MarketDatabase:
                     is_buy_order INTEGER NOT NULL,
                     price REAL NOT NULL,
                     volume_remain INTEGER NOT NULL,
-                    volume_total INTEGER NOT NULL,
-                    issued TEXT,
-                    duration INTEGER
+                    volume_total INTEGER NOT NULL
                 );
-
-                CREATE INDEX IF NOT EXISTS idx_orders_region_type
-                    ON market_orders(region_id, type_id, is_buy_order);
+                CREATE INDEX IF NOT EXISTS idx_orders_reg_loc_type
+                    ON market_orders(region_id, location_id, type_id);
+                CREATE INDEX IF NOT EXISTS idx_orders_reg_type
+                    ON market_orders(region_id, type_id);
 
                 CREATE TABLE IF NOT EXISTS market_history (
                     region_id INTEGER NOT NULL,
@@ -75,260 +79,361 @@ class MarketDatabase:
                     lowest REAL NOT NULL,
                     volume INTEGER NOT NULL,
                     order_count INTEGER NOT NULL,
+                    synced_at TEXT,
                     PRIMARY KEY (region_id, type_id, date)
                 );
-
-                CREATE TABLE IF NOT EXISTS history_sync_log (
-                    region_id INTEGER NOT NULL,
-                    type_id INTEGER NOT NULL,
-                    fetched_at_utc TEXT NOT NULL,
-                    PRIMARY KEY (region_id, type_id)
-                );
-
-                CREATE TABLE IF NOT EXISTS esi_http_cache (
-                    cache_key TEXT PRIMARY KEY,
-                    etag TEXT,
-                    expires TEXT,
-                    payload_json TEXT NOT NULL
-                );
+                CREATE INDEX IF NOT EXISTS idx_history_reg_type_date
+                    ON market_history(region_id, type_id, date);
 
                 CREATE TABLE IF NOT EXISTS patch_catalysts (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    patch_title TEXT NOT NULL,
-                    patch_date TEXT NOT NULL,
-                    patch_url TEXT NOT NULL,
-                    type_id INTEGER NOT NULL,
-                    item_name TEXT NOT NULL,
-                    sentiment TEXT NOT NULL,
-                    score_multiplier REAL NOT NULL,
-                    snippet TEXT NOT NULL,
-                    UNIQUE(patch_title, type_id)
+                    patch_title TEXT,
+                    patch_date TEXT,
+                    patch_url TEXT,
+                    type_id INTEGER,
+                    item_name TEXT,
+                    sentiment TEXT,
+                    score_multiplier REAL,
+                    snippet TEXT
                 );
                 """
             )
 
+            inv_cols = self._get_table_columns("inv_types")
+            if "name" in inv_cols and "type_name" not in inv_cols:
+                self._type_name_col = "name"
+            else:
+                self._type_name_col = "type_name"
+            self._ensure_column("inv_types", "volume", "REAL DEFAULT 1.0")
+            self._ensure_column("inv_types", "group_id", "INTEGER")
+            self.conn.execute(
+                f"CREATE INDEX IF NOT EXISTS idx_inv_types_name ON inv_types({self._type_name_col});"
+            )
+
+            cache_cols = self._get_table_columns("http_cache")
+            if "url" in cache_cols and "cache_key" not in cache_cols:
+                self._cache_key_col = "url"
+            else:
+                self._cache_key_col = "cache_key"
+            self._ensure_column("http_cache", "updated_at", "TEXT")
+
+            self._ensure_column("market_orders", "volume_total", "INTEGER DEFAULT 0")
+            self._ensure_column("market_history", "order_count", "INTEGER DEFAULT 0")
+            self._ensure_column("market_history", "synced_at", "TEXT")
+            self._ensure_column("patch_catalysts", "patch_url", "TEXT")
+            self._ensure_column("patch_catalysts", "snippet", "TEXT")
+
+        # One-time migration: wipe any pre-v1.4 synthetic demo history rows & cached history payloads
+        if self.get_meta("purged_legacy_demo_hist_v1", "0") != "1":
+            self.clear_market_history()
+            self.set_meta("demo_history_seeded", "0")
+            self.set_meta("purged_legacy_demo_hist_v1", "1")
+
+        # One-time cleanup: purge bulky /orders/ raw JSON blobs from http_cache
+        if self.get_meta("purged_order_http_cache_v1", "0") != "1":
+            with self._lock, self.conn:
+                self.conn.execute(
+                    f"DELETE FROM http_cache WHERE {self._cache_key_col} LIKE '%/orders/%';"
+                )
+            self.set_meta("purged_order_http_cache_v1", "1")
+            self.checkpoint()
+
+    def clear_market_history(self) -> None:
+        """Clears all stored price history and cached ESI /history/ responses."""
+        with self._lock, self.conn:
+            self.conn.execute("DELETE FROM market_history;")
+            self.conn.execute(
+                f"DELETE FROM http_cache WHERE {self._cache_key_col} LIKE '%/history/%';"
+            )
+
     def get_meta(self, key: str, default: str | None = None) -> str | None:
-        with self.connect() as conn:
-            row = conn.execute("SELECT value FROM app_metadata WHERE key = ?", (key,)).fetchone()
-            return str(row["value"]) if row else default
+        with self._lock:
+            row = self.conn.execute("SELECT value FROM meta WHERE key = ?;", (key,)).fetchone()
+            return row["value"] if row and row["value"] is not None else default
 
     def set_meta(self, key: str, value: str) -> None:
-        with self.connect() as conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO app_metadata (key, value) VALUES (?, ?)",
+        with self._lock, self.conn:
+            self.conn.execute(
+                "INSERT INTO meta (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
                 (key, str(value)),
             )
 
-    def get_inv_types_count(self) -> int:
-        with self.connect() as conn:
-            row = conn.execute("SELECT COUNT(*) AS cnt FROM inv_types").fetchone()
-            return int(row["cnt"]) if row else 0
-
     def has_inv_types(self) -> bool:
-        return self.get_inv_types_count() > 5000
+        with self._lock:
+            row = self.conn.execute("SELECT 1 FROM inv_types LIMIT 1;").fetchone()
+            return row is not None
 
     def upsert_inv_types(self, rows: Iterable[tuple[int, str, float, int | None]]) -> None:
-        with self.connect() as conn:
-            conn.executemany(
-                """
-                INSERT INTO inv_types (type_id, name, volume, market_group_id)
+        data = [(int(tid), str(name), float(vol or 1.0), grp) for tid, name, vol, grp in rows]
+        if not data:
+            return
+        col = self._type_name_col
+        with self._lock, self.conn:
+            self.conn.executemany(
+                f"""
+                INSERT INTO inv_types (type_id, {col}, volume, group_id)
                 VALUES (?, ?, ?, ?)
                 ON CONFLICT(type_id) DO UPDATE SET
-                    name=excluded.name,
-                    volume=excluded.volume,
-                    market_group_id=excluded.market_group_id
+                    {col} = excluded.{col},
+                    volume = excluded.volume,
+                    group_id = COALESCE(excluded.group_id, inv_types.group_id);
                 """,
-                rows,
+                data,
             )
 
     def get_type_lookup(self) -> dict[int, dict]:
-        with self.connect() as conn:
-            rows = conn.execute(
-                "SELECT type_id, name, volume, market_group_id FROM inv_types"
+        col = self._type_name_col
+        with self._lock:
+            rows = self.conn.execute(
+                f"SELECT type_id, {col} AS type_name, volume, group_id FROM inv_types;"
             ).fetchall()
             return {
-                r["type_id"]: {
-                    "name": r["name"],
-                    "volume": r["volume"] or 0.01,
-                    "market_group_id": r["market_group_id"],
+                int(r["type_id"]): {
+                    "name": str(r["type_name"]),
+                    "volume": float(r["volume"] or 1.0),
+                    "group_id": r["group_id"],
                 }
                 for r in rows
             }
 
     def get_name_to_id_map(self) -> dict[str, int]:
-        with self.connect() as conn:
-            rows = conn.execute("SELECT type_id, name FROM inv_types").fetchall()
-            return {r["name"]: r["type_id"] for r in rows}
+        col = self._type_name_col
+        with self._lock:
+            rows = self.conn.execute(
+                f"SELECT type_id, {col} AS type_name FROM inv_types;"
+            ).fetchall()
+            return {str(r["type_name"]): int(r["type_id"]) for r in rows}
 
     def get_http_cache(self, cache_key: str) -> tuple[str | None, str | None]:
-        with self.connect() as conn:
-            row = conn.execute(
-                "SELECT etag, payload_json FROM esi_http_cache WHERE cache_key = ?",
+        key_col = self._cache_key_col
+        with self._lock:
+            row = self.conn.execute(
+                f"SELECT etag, payload FROM http_cache WHERE {key_col} = ?;",
                 (cache_key,),
             ).fetchone()
-            if row:
-                return row["etag"], row["payload_json"]
-            return None, None
+            if not row:
+                return None, None
+            return row["etag"], row["payload"]
 
-    def set_http_cache(self, cache_key: str, etag: str | None, expires: str | None, payload_json: str) -> None:
-        with self.connect() as conn:
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO esi_http_cache (cache_key, etag, expires, payload_json)
-                VALUES (?, ?, ?, ?)
+    def set_http_cache(
+        self, cache_key: str, etag: str | None, expires: str | None, payload: str
+    ) -> None:
+        self.set_http_cache_batch([(cache_key, etag, expires, payload)])
+
+    def set_http_cache_batch(
+        self, entries: list[tuple[str, str | None, str | None, str]]
+    ) -> None:
+        if not entries:
+            return
+        key_col = self._cache_key_col
+        now_iso = datetime.now(timezone.utc).isoformat()
+        rows = [(k, etag, exp, payload, now_iso) for k, etag, exp, payload in entries]
+        with self._lock, self.conn:
+            self.conn.executemany(
+                f"""
+                INSERT INTO http_cache ({key_col}, etag, expires, payload, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT({key_col}) DO UPDATE SET
+                    etag = excluded.etag,
+                    expires = excluded.expires,
+                    payload = excluded.payload,
+                    updated_at = excluded.updated_at;
                 """,
-                (cache_key, etag, expires, payload_json),
+                rows,
             )
-
-    def get_recently_synced_history_ids(self, region_id: int, max_age_hours: float = 18.0) -> set[int]:
-        cutoff = datetime.now(timezone.utc).timestamp() - (max_age_hours * 3600.0)
-        recent: set[int] = set()
-        with self.connect() as conn:
-            rows = conn.execute(
-                "SELECT type_id, fetched_at_utc FROM history_sync_log WHERE region_id = ?",
-                (region_id,),
-            ).fetchall()
-            for r in rows:
-                try:
-                    ts = datetime.fromisoformat(r["fetched_at_utc"]).timestamp()
-                    if ts >= cutoff:
-                        recent.add(int(r["type_id"]))
-                except ValueError:
-                    continue
-        return recent
-
-    def clear_demo_orders(self) -> None:
-        """Removes synthetic demo orders (order_id >= 9,000,000,000) once real ESI data arrives."""
-        with self.connect() as conn:
-            conn.execute("DELETE FROM market_orders WHERE order_id >= 9000000000")
 
     def replace_region_orders(self, region_id: int, orders: list[dict]) -> None:
-        if not orders:
-            return
-        with self.connect() as conn:
-            conn.execute("DELETE FROM market_orders WHERE order_id >= 9000000000")
-            conn.execute("DELETE FROM market_orders WHERE region_id = ?", (region_id,))
-            conn.executemany(
-                """
-                INSERT OR REPLACE INTO market_orders (
-                    order_id, region_id, location_id, type_id, is_buy_order,
-                    price, volume_remain, volume_total, issued, duration
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                [
-                    (
-                        o["order_id"],
-                        region_id,
-                        o["location_id"],
-                        o["type_id"],
-                        1 if o["is_buy_order"] else 0,
-                        o["price"],
-                        o["volume_remain"],
-                        o["volume_total"],
-                        o.get("issued", ""),
-                        o.get("duration", 90),
-                    )
-                    for o in orders
-                ],
+        rows = [
+            (
+                int(o["order_id"]),
+                int(region_id),
+                int(o["location_id"]),
+                int(o["type_id"]),
+                1 if o["is_buy_order"] else 0,
+                float(o["price"]),
+                int(o["volume_remain"]),
+                int(o.get("volume_total", o["volume_remain"])),
             )
-            conn.execute(
-                "INSERT OR REPLACE INTO app_metadata (key, value) VALUES ('has_live_esi_data', '1')"
-            )
-            conn.execute(
-                "INSERT OR REPLACE INTO app_metadata (key, value) VALUES ('last_esi_sync_utc', ?)",
-                (datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),),
-            )
-        self.checkpoint()
+            for o in orders
+        ]
+        bulk_reindex = len(rows) > 25_000
+        with self._lock, self.conn:
+            if bulk_reindex:
+                self.conn.execute("DROP INDEX IF EXISTS idx_orders_reg_loc_type;")
+                self.conn.execute("DROP INDEX IF EXISTS idx_orders_reg_type;")
 
-    def upsert_history_batch(self, region_id: int, batch: list[tuple[int, list[dict]]]) -> None:
-        if not batch:
-            return
-        now_iso = datetime.now(timezone.utc).isoformat()
-        hist_rows = []
-        log_rows = []
-        for tid, entries in batch:
-            log_rows.append((region_id, tid, now_iso))
-            for e in entries:
-                hist_rows.append(
-                    (
-                        region_id,
-                        tid,
-                        e["date"],
-                        e["average"],
-                        e["highest"],
-                        e["lowest"],
-                        e["volume"],
-                        e["order_count"],
-                    )
-                )
-        with self.connect() as conn:
-            if hist_rows:
-                conn.executemany(
+            self.conn.execute("DELETE FROM market_orders WHERE region_id = ?;", (int(region_id),))
+            if rows:
+                self.conn.executemany(
                     """
-                    INSERT OR REPLACE INTO market_history (
-                        region_id, type_id, date, average, highest, lowest, volume, order_count
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT OR REPLACE INTO market_orders (
+                        order_id, region_id, location_id, type_id,
+                        is_buy_order, price, volume_remain, volume_total
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
                     """,
-                    hist_rows,
+                    rows,
                 )
-            conn.executemany(
+
+            if bulk_reindex:
+                self.conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_orders_reg_loc_type "
+                    "ON market_orders(region_id, location_id, type_id);"
+                )
+                self.conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_orders_reg_type "
+                    "ON market_orders(region_id, type_id);"
+                )
+
+    def get_recently_synced_history_ids(self, region_id: int, max_age_hours: float = 18.0) -> set[int]:
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=max_age_hours)).isoformat()
+        with self._lock:
+            rows = self.conn.execute(
                 """
-                INSERT OR REPLACE INTO history_sync_log (region_id, type_id, fetched_at_utc)
-                VALUES (?, ?, ?)
+                SELECT type_id
+                FROM market_history
+                WHERE region_id = ?
+                GROUP BY type_id
+                HAVING MAX(synced_at) >= ?;
                 """,
-                log_rows,
-            )
+                (int(region_id), cutoff),
+            ).fetchall()
+            return {int(r["type_id"]) for r in rows}
 
     def upsert_history(self, region_id: int, type_id: int, entries: list[dict]) -> None:
         self.upsert_history_batch(region_id, [(type_id, entries)])
 
-    def replace_patch_catalysts(self, catalysts: list[dict]) -> None:
-        with self.connect() as conn:
-            conn.execute("DELETE FROM patch_catalysts")
-            conn.executemany(
-                """
-                INSERT OR REPLACE INTO patch_catalysts (
-                    patch_title, patch_date, patch_url, type_id, item_name,
-                    sentiment, score_multiplier, snippet
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                [
+    def upsert_history_batch(
+        self, region_id: int, batch: list[tuple[int, list[dict]]]
+    ) -> None:
+        if not batch:
+            return
+        now_iso = datetime.now(timezone.utc).isoformat()
+        cutoff_date = (datetime.now(timezone.utc).date() - timedelta(days=400)).isoformat()
+
+        rows = []
+        for tid, entries in batch:
+            tid_int = int(tid)
+            for e in entries:
+                dt_str = str(e["date"])[:10]
+                if dt_str < cutoff_date:
+                    continue
+                rows.append(
                     (
-                        c["patch_title"],
-                        c["patch_date"],
-                        c["patch_url"],
-                        c["type_id"],
-                        c["item_name"],
-                        c["sentiment"],
-                        c["score_multiplier"],
-                        c["snippet"],
+                        int(region_id),
+                        tid_int,
+                        dt_str,
+                        float(e["average"]),
+                        float(e["highest"]),
+                        float(e["lowest"]),
+                        int(e["volume"]),
+                        int(e.get("order_count", 0)),
+                        now_iso,
                     )
-                    for c in catalysts
-                ],
+                )
+
+        if not rows:
+            return
+
+        with self._lock, self.conn:
+            self.conn.executemany(
+                """
+                INSERT INTO market_history (
+                    region_id, type_id, date, average, highest, lowest, volume, order_count, synced_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(region_id, type_id, date) DO UPDATE SET
+                    average = excluded.average,
+                    highest = excluded.highest,
+                    lowest = excluded.lowest,
+                    volume = excluded.volume,
+                    order_count = excluded.order_count,
+                    synced_at = excluded.synced_at;
+                """,
+                rows,
+            )
+            self.conn.execute(
+                "DELETE FROM market_history WHERE region_id = ? AND date < ?;",
+                (int(region_id), cutoff_date),
             )
 
-    def load_orders_df(self, region_id: int | None = None) -> pd.DataFrame:
-        query = "SELECT * FROM market_orders"
-        params: tuple = ()
-        if region_id is not None:
-            query += " WHERE region_id = ?"
-            params = (region_id,)
-        with self.connect() as conn:
-            return pd.read_sql_query(query, conn, params=params)
+    def replace_patch_catalysts(self, catalysts: list[dict]) -> None:
+        deduped: dict[tuple[str, int], dict] = {}
+        for c in catalysts:
+            key = (str(c.get("patch_url", "")), int(c["type_id"]))
+            if key not in deduped:
+                deduped[key] = dict(c)
+            else:
+                existing_snip = str(deduped[key].get("snippet", ""))
+                new_snip = str(c.get("snippet", ""))
+                if new_snip and new_snip not in existing_snip:
+                    deduped[key]["snippet"] = f"{existing_snip}\n\n{new_snip}".strip()
 
-    def load_history_df(self, region_id: int, type_id: int | None = None) -> pd.DataFrame:
-        query = "SELECT * FROM market_history WHERE region_id = ?"
-        params: list = [region_id]
-        if type_id is not None:
-            query += " AND type_id = ?"
-            params.append(type_id)
-        query += " ORDER BY date ASC"
-        with self.connect() as conn:
-            return pd.read_sql_query(query, conn, params=params)
+        rows = [
+            (
+                str(c.get("patch_title", "")),
+                str(c.get("patch_date", "")),
+                str(c.get("patch_url", "")),
+                int(c["type_id"]),
+                str(c.get("item_name", "")),
+                str(c.get("sentiment", "PATCH MENTION")),
+                float(c.get("score_multiplier", 1.08)),
+                str(c.get("snippet", "")),
+            )
+            for c in deduped.values()
+        ]
+
+        with self._lock, self.conn:
+            self.conn.execute("DELETE FROM patch_catalysts;")
+            if rows:
+                self.conn.executemany(
+                    """
+                    INSERT INTO patch_catalysts (
+                        patch_title, patch_date, patch_url, type_id,
+                        item_name, sentiment, score_multiplier, snippet
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    rows,
+                )
+
+    def load_orders_df(self) -> pd.DataFrame:
+        with self._lock:
+            return pd.read_sql_query(
+                """
+                SELECT order_id, region_id, location_id, type_id,
+                       is_buy_order, price, volume_remain, volume_total
+                FROM market_orders;
+                """,
+                self.conn,
+            )
+
+    def load_history_df(self, region_id: int) -> pd.DataFrame:
+        with self._lock:
+            return pd.read_sql_query(
+                """
+                SELECT region_id, type_id, date, average, highest, lowest, volume, order_count
+                FROM market_history
+                WHERE region_id = ?
+                ORDER BY type_id ASC, date ASC;
+                """,
+                self.conn,
+                params=(int(region_id),),
+            )
 
     def load_patch_catalysts_df(self) -> pd.DataFrame:
-        with self.connect() as conn:
+        with self._lock:
             return pd.read_sql_query(
-                "SELECT * FROM patch_catalysts ORDER BY patch_date DESC, score_multiplier DESC",
-                conn,
+                """
+                SELECT patch_title, patch_date, patch_url, type_id,
+                       item_name, sentiment, score_multiplier, snippet
+                FROM patch_catalysts
+                ORDER BY patch_date DESC, id ASC;
+                """,
+                self.conn,
             )
+
+    def checkpoint(self) -> None:
+        with self._lock:
+            try:
+                self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            except Exception:
+                pass

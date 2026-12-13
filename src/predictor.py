@@ -1,4 +1,3 @@
-from datetime import datetime, timedelta
 import math
 import random
 import numpy as np
@@ -17,7 +16,6 @@ def _norm_cdf_vec(z: np.ndarray) -> np.ndarray:
 
 
 class MarketAnalyticsEngine:
-    # In-memory cache so changing skills/standings never re-reads SQLite from disk
     _cached_type_map: dict[int, dict] | None = None
     _cached_orders_df: pd.DataFrame | None = None
     _cached_patches_df: pd.DataFrame | None = None
@@ -26,7 +24,6 @@ class MarketAnalyticsEngine:
 
     @classmethod
     def invalidate_cache(cls) -> None:
-        """Call only after a live ESI sync or SDE catalog update."""
         cls._cached_type_map = None
         cls._cached_orders_df = None
         cls._cached_patches_df = None
@@ -63,6 +60,19 @@ class MarketAnalyticsEngine:
             MarketAnalyticsEngine._cached_patches_df = self.db.load_patch_catalysts_df()
 
         if primary_region_id not in MarketAnalyticsEngine._cached_hist_by_region:
+            # Purge any pre-v1.4 legacy demo history before reading history rows
+            if self.db.get_meta("purged_legacy_demo_hist_v1", "0") != "1":
+                conn = getattr(self.db, "conn", None) or getattr(self.db, "_conn", None)
+                if conn is not None:
+                    try:
+                        with conn:
+                            conn.execute("DELETE FROM market_history")
+                            conn.execute("DELETE FROM http_cache WHERE url LIKE '%/history/%'")
+                    except Exception:
+                        pass
+                self.db.set_meta("purged_legacy_demo_hist_v1", "1")
+                self.db.set_meta("demo_history_seeded", "0")
+
             hist_df = self.db.load_history_df(primary_region_id)
             MarketAnalyticsEngine._cached_hist_by_region[primary_region_id] = hist_df
             MarketAnalyticsEngine._cached_vol_stats_by_region[primary_region_id] = (
@@ -78,35 +88,73 @@ class MarketAnalyticsEngine:
         )
 
     def build_all_views(self, primary_region_id: int, primary_station_id: int) -> dict[str, pd.DataFrame]:
-        type_map, orders_df, hist_df, patches_df, vol_stats = self._get_cached_tables(primary_region_id)
+        type_map, orders_df, hist_df, patches_raw_df, vol_stats = self._get_cached_tables(primary_region_id)
 
         patch_boost: dict[int, tuple[str, float]] = {}
-        if not patches_df.empty:
+        if not patches_raw_df.empty:
             for tid, sent, mult in zip(
-                patches_df["type_id"], patches_df["sentiment"], patches_df["score_multiplier"]
+                patches_raw_df["type_id"], patches_raw_df["sentiment"], patches_raw_df["score_multiplier"]
             ):
                 tid_int = int(tid)
                 if tid_int not in patch_boost:
                     patch_boost[tid_int] = (str(sent), float(mult))
 
+        mer_isk_adj_pct = float(self.db.get_meta("mer_isk_adj_pct", "0.50") or "0.50")
+
         margin_df = self._compute_margin_finder(
             orders_df, vol_stats, type_map, patch_boost, primary_region_id, primary_station_id
         )
         trends_df = self._compute_trend_predictor(
-            orders_df, hist_df, vol_stats, type_map, patch_boost, primary_region_id, primary_station_id
+            orders_df,
+            hist_df,
+            vol_stats,
+            type_map,
+            patch_boost,
+            primary_region_id,
+            primary_station_id,
+            mer_isk_adj_pct=mer_isk_adj_pct,
         )
         hauling_df = self._compute_regional_arbitrage(
             orders_df, vol_stats, type_map, primary_region_id, primary_station_id
         )
         hubs_df = self._compute_hub_metrics(orders_df)
+        patches_view_df = self._format_patches_view(patches_raw_df)
 
         return {
             "margin": margin_df,
             "trends": trends_df,
             "hauling": hauling_df,
             "hubs": hubs_df,
-            "patches": patches_df,
+            "patches": patches_view_df,
         }
+
+    @staticmethod
+    def _format_patches_view(patches_raw_df: pd.DataFrame) -> pd.DataFrame:
+        if patches_raw_df.empty:
+            return pd.DataFrame(
+                columns=[
+                    "Patch Date",
+                    "Patch Title",
+                    "Type ID",
+                    "Item Name",
+                    "Impact",
+                    "Multiplier",
+                    "Patch Note Snippet",
+                    "Patch URL",
+                ]
+            )
+        return pd.DataFrame(
+            {
+                "Patch Date": patches_raw_df["patch_date"],
+                "Patch Title": patches_raw_df["patch_title"],
+                "Type ID": patches_raw_df["type_id"].astype(int),
+                "Item Name": patches_raw_df["item_name"],
+                "Impact": patches_raw_df["sentiment"],
+                "Multiplier": patches_raw_df["score_multiplier"].round(2),
+                "Patch Note Snippet": patches_raw_df["snippet"],
+                "Patch URL": patches_raw_df["patch_url"],
+            }
+        )
 
     def get_item_snapshot(self, region_id: int, station_id: int, type_id: int) -> dict:
         """Computes live metrics for ANY module/item regardless of margin or daily volume."""
@@ -354,6 +402,87 @@ class MarketAnalyticsEngine:
         )
         return df.sort_values(by="Risk-Adj ISK / Day", ascending=False).reset_index(drop=True)
 
+    @staticmethod
+    def _multi_horizon_ridge_fair_value(
+        prices: np.ndarray, vols: np.ndarray, horizon_days: int
+    ) -> tuple[float, float, float]:
+        """
+        Recency-weighted Ridge regression across yearly (365d), quarterly (90d),
+        monthly (30d), and weekly (7d) rolling windows.
+        Returns (predicted_fair_value, r2_fit_quality, mu_30).
+        """
+        n = len(prices)
+        w_365 = prices[-365:]
+        w_90 = prices[-90:]
+        w_30 = prices[-30:]
+        w_7 = prices[-7:]
+
+        mu_365 = float(np.median(w_365))
+        mu_90 = float(np.median(w_90))
+        mu_30 = float(np.median(w_30))
+        mu_7 = float(np.average(w_7, weights=np.maximum(1.0, vols[-7:])))
+
+        structural_anchor = (0.15 * mu_365) + (0.20 * mu_90) + (0.35 * mu_30) + (0.30 * mu_7)
+
+        if mu_365 > 0 and mu_30 < mu_365 * 0.80:
+            structural_anchor = min(structural_anchor, mu_30 * 1.15)
+
+        if n < 45:
+            return structural_anchor, 0.55, mu_30
+
+        h = min(horizon_days, max(3, n // 6))
+        s = pd.Series(prices)
+        v_s = pd.Series(np.maximum(1.0, vols))
+
+        f_yr = s.rolling(min(365, n), min_periods=15).median().to_numpy()
+        f_qtr = s.rolling(min(90, n), min_periods=10).median().to_numpy()
+        f_mo = s.rolling(min(30, n), min_periods=7).median().to_numpy()
+        f_wk = s.rolling(7, min_periods=3).mean().to_numpy()
+        vol_ratio = (v_s.rolling(7, min_periods=1).mean() / v_s.rolling(60, min_periods=5).mean()).to_numpy()
+
+        valid_end = n - h
+        start_idx = 15
+        if valid_end - start_idx < 20:
+            return structural_anchor, 0.60, mu_30
+
+        X = np.column_stack(
+            [
+                np.ones(valid_end - start_idx),
+                f_yr[start_idx:valid_end],
+                f_qtr[start_idx:valid_end],
+                f_mo[start_idx:valid_end],
+                f_wk[start_idx:valid_end],
+                vol_ratio[start_idx:valid_end] * f_mo[start_idx:valid_end],
+            ]
+        )
+        y = prices[start_idx + h : valid_end + h]
+
+        sample_age = np.arange(len(y) - 1, -1, -1, dtype=float)
+        sample_weights = np.exp(-sample_age / 60.0)
+        W_sqrt = np.sqrt(sample_weights)[:, None]
+        Xw = X * W_sqrt
+        yw = y * np.sqrt(sample_weights)
+
+        reg = np.eye(X.shape[1]) * 2.5
+        reg[0, 0] = 0.0
+        try:
+            beta = np.linalg.solve(Xw.T @ Xw + reg, Xw.T @ yw)
+            x_now = np.array([1.0, mu_365, mu_90, mu_30, mu_7, float(vol_ratio[-1]) * mu_30])
+            reg_pred = float(x_now @ beta)
+
+            y_hat = X @ beta
+            ss_res = float(np.sum((y - y_hat) ** 2))
+            ss_tot = float(np.sum((y - np.mean(y)) ** 2)) + 1e-9
+            r2 = max(0.0, min(0.98, 1.0 - (ss_res / ss_tot)))
+        except np.linalg.LinAlgError:
+            reg_pred = structural_anchor
+            r2 = 0.50
+
+        blended = (0.45 * reg_pred) + (0.55 * structural_anchor)
+        if mu_365 > 0 and mu_30 < mu_365 * 0.80:
+            blended = min(blended, mu_30 * 1.20)
+        return max(1.0, blended), r2, mu_30
+
     def _compute_trend_predictor(
         self,
         orders_df: pd.DataFrame,
@@ -363,6 +492,7 @@ class MarketAnalyticsEngine:
         patch_boost: dict[int, tuple[str, float]],
         region_id: int,
         station_id: int,
+        mer_isk_adj_pct: float = 0.50,
     ) -> pd.DataFrame:
         if hist_df.empty:
             return pd.DataFrame()
@@ -373,8 +503,14 @@ class MarketAnalyticsEngine:
         if hub_orders.empty:
             hub_orders = orders_df[orders_df["region_id"] == region_id]
 
-        low_sells = hub_orders[hub_orders["is_buy_order"] == 0].groupby("type_id")["price"].min().to_dict()
-        high_buys = hub_orders[hub_orders["is_buy_order"] == 1].groupby("type_id")["price"].max().to_dict()
+        sells_df = hub_orders[hub_orders["is_buy_order"] == 0].sort_values("price")
+        robust_sells: dict[int, float] = {}
+        for tid, grp in sells_df.groupby("type_id", sort=False):
+            top3 = grp.head(3)
+            robust_sells[int(tid)] = float(
+                np.average(top3["price"], weights=np.maximum(1, top3["volume_remain"]))
+            )
+
         comp_counts = hub_orders.groupby("type_id")["order_id"].count().to_dict()
 
         b_fee = self.fees.broker_fee_rate
@@ -382,72 +518,115 @@ class MarketAnalyticsEngine:
         min_vol = self.fees.min_daily_volume
         prob_col = f"Sell Prob ({self.horizon_days}d) %"
 
+        horizon_mer_pct = mer_isk_adj_pct * (self.horizon_days / 30.0)
+        mer_mult = 1.0 + (max(-3.0, min(3.0, horizon_mer_pct)) / 100.0)
+
+        parsed_dates = pd.to_datetime(hist_df["date"], errors="coerce")
+        ref_latest_dt = parsed_dates.max()
+        if pd.isna(ref_latest_dt):
+            ref_latest_dt = pd.Timestamp.utcnow().tz_localize(None)
+
         rows = []
         for tid, group in hist_df.groupby("type_id", sort=False):
             tid = int(tid)
-            if len(group) < 15:
+            if len(group) < 15 or tid not in robust_sells:
+                continue
+
+            grp_dates = pd.to_datetime(group["date"], errors="coerce")
+            latest_item_dt = grp_dates.max()
+            if pd.isna(latest_item_dt) or (ref_latest_dt - latest_item_dt).days > 7:
                 continue
 
             prices = group["average"].to_numpy(dtype=float)
+            highs = group["highest"].to_numpy(dtype=float)
             vols = group["volume"].to_numpy(dtype=float)
+
             mean_daily_vol = float(np.mean(vols[-30:]))
             if not self.include_all_margins and mean_daily_vol < min_vol:
                 continue
 
+            recent_prices = prices[-90:]
+            recent_highs = highs[-90:]
+            hist_p10 = float(np.percentile(recent_prices, 10))
+            hist_p50 = float(np.percentile(recent_prices, 50))
+            hist_p90 = float(np.percentile(recent_prices, 90))
+            hist_ceiling = float(np.percentile(recent_highs, 90))
+
+            raw_ask = float(robust_sells[tid])
+            if raw_ask > hist_ceiling * 1.50 and not self.include_all_margins:
+                continue
+            curr_price = min(raw_ask, hist_ceiling)
+            if curr_price <= 0:
+                continue
+
+            reg_fair_raw, r2_quality, mu_30 = self._multi_horizon_ridge_fair_value(
+                prices, vols, self.horizon_days
+            )
+            fair_value_isk = reg_fair_raw * mer_mult
+
+            fair_value_isk = max(hist_p10, min(hist_p90, fair_value_isk))
+            if curr_price >= mu_30 * 0.85:
+                fair_value_isk = min(fair_value_isk, curr_price * 1.25)
+            else:
+                fair_value_isk = min(fair_value_isk, mu_30 * 1.15)
+
+            # Data-anomaly sanity guard: reject extreme ratios (>2.5x current ask) unless Show All is checked
+            if not self.include_all_margins and fair_value_isk > curr_price * 2.50:
+                continue
+
+            undervalued_pct = (
+                ((fair_value_isk - curr_price) / fair_value_isk) * 100.0 if fair_value_isk > 0 else 0.0
+            )
+
             sma_30 = float(np.mean(prices[-30:]))
             std_30 = float(np.std(prices[-30:])) or (sma_30 * 0.03)
-            ema_7 = float(pd.Series(prices).ewm(span=7).mean().iloc[-1])
-            ema_21 = float(pd.Series(prices).ewm(span=21).mean().iloc[-1])
-
-            curr_price = float(low_sells.get(tid, prices[-1]))
-            entry_price = float(high_buys.get(tid, curr_price * 0.96))
-
             z_score = (curr_price - sma_30) / std_30
-            momentum_pct = ((ema_7 - ema_21) / ema_21) * 100.0 if ema_21 > 0 else 0.0
 
             y = prices[-30:] - sma_30
             if len(y) >= 10 and np.std(y[:-1]) > 0:
                 phi = float(np.corrcoef(y[:-1], y[1:])[0, 1])
-                phi = min(0.96, max(0.15, phi))
+                phi = min(0.95, max(0.15, phi))
                 half_life = float(-np.log(2.0) / np.log(phi))
             else:
                 half_life = 7.0
 
             catalyst_label, catalyst_mult = patch_boost.get(tid, ("—", 1.0))
 
-            if catalyst_mult >= 1.15:
-                signal = "PATCH CATALYST BUY"
-                target_exit = max(curr_price, sma_30) * catalyst_mult
-                trend_window = min(28.0, max(5.0, half_life * 1.3))
-                confidence = min(92.0, 68.0 + abs(z_score) * 6.0)
-            elif z_score <= -1.15 and np.mean(vols[-7:]) >= 0.7 * np.mean(vols[-30:]):
-                signal = "DIP MEAN-REVERSION"
-                target_exit = sma_30 + (0.25 * std_30)
+            if catalyst_mult >= 1.15 and curr_price <= hist_p90 and fair_value_isk >= curr_price * 1.03:
+                signal = "PATCH CATALYST UNDERVALUED"
+                target_exit = min(hist_ceiling, max(fair_value_isk, curr_price * 1.05) * min(1.12, catalyst_mult))
+                trend_window = min(28.0, max(5.0, half_life * 1.2))
+                confidence = min(92.0, 62.0 + r2_quality * 22.0 + max(0.0, undervalued_pct))
+            elif undervalued_pct >= 5.0 and z_score <= -0.65:
+                signal = "UNDERVALUED (MULTI-HORIZON)"
+                target_exit = min(hist_p90, fair_value_isk)
                 trend_window = min(25.0, max(3.0, half_life))
-                confidence = min(89.0, 60.0 + abs(z_score) * 10.0)
-            elif momentum_pct >= 3.5 and z_score < 1.8:
-                signal = "MOMENTUM BREAKOUT"
-                target_exit = curr_price * (1.0 + min(0.18, momentum_pct / 100.0 * 1.5))
-                trend_window = min(14.0, max(2.0, half_life * 0.7))
-                confidence = min(84.0, 58.0 + momentum_pct * 2.0)
-            elif z_score >= 1.6:
-                signal = "OVERBOUGHT / SELL"
-                target_exit = sma_30
-                trend_window = 0.5
-                confidence = min(88.0, 62.0 + z_score * 8.0)
+                confidence = min(90.0, 55.0 + r2_quality * 25.0 + min(15.0, undervalued_pct))
+            elif undervalued_pct >= 3.5 and curr_price < hist_p50:
+                signal = "BELOW FAIR VALUE"
+                target_exit = min(hist_p90, fair_value_isk)
+                trend_window = min(21.0, max(3.0, half_life * 0.9))
+                confidence = min(85.0, 52.0 + r2_quality * 22.0 + min(12.0, undervalued_pct))
             elif self.include_all_margins:
-                signal = "RANGE / NEUTRAL"
-                target_exit = sma_30
+                if z_score >= 1.65 or curr_price > hist_p90 * 1.05:
+                    signal = "OVERVALUED / AVOID"
+                else:
+                    signal = "FAIRLY VALUED"
+                target_exit = fair_value_isk
                 trend_window = round(half_life, 1)
-                confidence = 50.0
+                confidence = round(50.0 + r2_quality * 20.0, 1)
             else:
                 continue
 
-            net_entry = entry_price * (1.0 + b_fee)
+            target_exit = min(hist_ceiling, target_exit)
+
+            # Calculate swing ROI conservatively from Current Ask (with broker fee) to Target Exit (net of fees/tax)
+            net_entry = curr_price * (1.0 + b_fee)
             net_exit = target_exit * (1.0 - b_fee - s_tax)
             expected_roi = ((net_exit - net_entry) / net_entry) * 100.0
 
-            if not self.include_all_margins and expected_roi < 3.0 and signal != "OVERBOUGHT / SELL":
+            # Never recommend negative or sub-threshold ROI trades unless Show All Items is checked
+            if not self.include_all_margins and (expected_roi < 3.0 or target_exit <= curr_price):
                 continue
 
             competitors = int(comp_counts.get(tid, 6))
@@ -466,12 +645,13 @@ class MarketAnalyticsEngine:
                 {
                     "Type ID": tid,
                     "Item Name": meta["name"],
-                    "Signal": signal,
-                    "Entry Bid (ISK)": round(entry_price, 2),
-                    "Current Sell (ISK)": round(curr_price, 2),
+                    "Valuation Signal": signal,
+                    "Current Ask (ISK)": round(curr_price, 2),
+                    "Fair Value (ISK)": round(fair_value_isk, 2),
+                    "Undervalued %": round(undervalued_pct, 2),
                     "Target Exit (ISK)": round(target_exit, 2),
                     "Expected Net ROI %": round(expected_roi, 2),
-                    "Z-Score": round(z_score, 2),
+                    "MER Horizon Adj %": round(horizon_mer_pct, 2),
                     prob_col: sell_prob,
                     "Time-to-Profit (Days)": ttp_days,
                     "Confidence %": round(confidence, 1),
@@ -658,40 +838,33 @@ class MarketAnalyticsEngine:
         return pd.DataFrame(rows)
 
     def seed_demo_data(self) -> None:
+        # Only seed temporary preview orders before first live sync; never write synthetic history rows.
         demo_items = [
-            (2048, "Damage Control II", 5.0, 615),
-            (31790, "Medium Core Defense Field Extender II", 10.0, 968),
-            (11269, "Multispectrum Energized Membrane II", 5.0, 549),
-            (2281, "Multispectrum Shield Hardener II", 5.0, 547),
-            (1952, "50MN Cold-Gas Enduring Microwarpdrive", 10.0, 542),
-            (14264, "Republic Fleet Large Shield Extender", 10.0, 545),
-            (15895, "Caldari Navy Warp Scrambler", 5.0, 591),
-            (3244, "Imperial Navy Stasis Webifier", 5.0, 588),
-            (13945, "Domination 100MN Afterburner", 25.0, 542),
-            (19323, "Dread Guristas Multispectrum Shield Hardener", 5.0, 547),
-            (29001, "Gist X-Type X-Large Shield Booster", 50.0, 546),
-            (18881, "Corpus X-Type Large Armor Repairer", 25.0, 536),
-            (44992, "Pithum C-Type Multispectrum Shield Hardener", 5.0, 547),
-            (2456, "Hobgoblin II", 5.0, 837),
-            (28213, "Caldari Navy Vespa", 10.0, 837),
-            (40520, "Large Skill Injector", 0.01, 1888),
+            (2048, "Damage Control II", 5.0, 615, 580_000.0),
+            (31790, "Medium Core Defense Field Extender I", 10.0, 968, 1_150_000.0),
+            (11269, "Multispectrum Energized Membrane II", 5.0, 549, 680_000.0),
+            (2281, "Multispectrum Shield Hardener II", 5.0, 547, 740_000.0),
+            (1952, "50MN Cold-Gas Enduring Microwarpdrive", 10.0, 542, 420_000.0),
+            (14264, "Republic Fleet Large Shield Extender", 10.0, 545, 29_500_000.0),
+            (15895, "Caldari Navy Warp Scrambler", 5.0, 591, 44_000_000.0),
+            (3244, "Imperial Navy Stasis Webifier", 5.0, 588, 41_500_000.0),
+            (13945, "Domination 100MN Afterburner", 25.0, 542, 165_000_000.0),
+            (2456, "Hobgoblin II", 5.0, 837, 465_000.0),
+            (28213, "Caldari Navy Vespa", 10.0, 837, 2_850_000.0),
+            (40520, "Large Skill Injector", 0.01, 1888, 725_000_000.0),
         ]
-        self.db.upsert_inv_types(demo_items)
+        self.db.upsert_inv_types([(t, n, v, g) for t, n, v, g, _ in demo_items])
 
         rng = random.Random(42)
         orders = []
         oid = 9_000_000_000
-        today = datetime.utcnow().date()
 
         for hub_idx, hub in enumerate(TRADE_HUBS.values()):
             hub_markup = 1.0 + (hub_idx * 0.085)
-            for tid, name, vol, _ in demo_items:
-                base_price = (tid % 500 + 25) * 185_000.0 * hub_markup
-                if tid == 40520:
-                    base_price = 715_000_000.0 * (1.0 + hub_idx * 0.012)
-
-                high_buy = base_price * 0.87
-                low_sell = base_price * 1.04
+            for tid, _name, _vol, _grp, ref_price in demo_items:
+                base_price = ref_price * hub_markup
+                high_buy = base_price * 0.89
+                low_sell = base_price * 1.03
 
                 for i in range(rng.randint(3, 8)):
                     oid += 1
@@ -701,7 +874,7 @@ class MarketAnalyticsEngine:
                             "location_id": hub.station_id,
                             "type_id": tid,
                             "is_buy_order": True,
-                            "price": round(high_buy * (1.0 - i * 0.012), 2),
+                            "price": round(high_buy * (1.0 - i * 0.010), 2),
                             "volume_remain": rng.randint(40, 180),
                             "volume_total": 200,
                         }
@@ -713,58 +886,14 @@ class MarketAnalyticsEngine:
                             "location_id": hub.station_id,
                             "type_id": tid,
                             "is_buy_order": False,
-                            "price": round(low_sell * (1.0 + i * 0.015), 2),
+                            "price": round(low_sell * (1.0 + i * 0.012), 2),
                             "volume_remain": rng.randint(50, 220),
                             "volume_total": 250,
                         }
                     )
-
-                if hub.region_id == 10000002:
-                    hist_entries = []
-                    walk = base_price * 1.08
-                    for d in range(60, -1, -1):
-                        dt = (today - timedelta(days=d)).isoformat()
-                        drift = -0.0025 if tid in (15895, 3244, 44992) else 0.0005
-                        walk = max(1000.0, walk * (1.0 + drift + rng.uniform(-0.025, 0.025)))
-                        hist_entries.append(
-                            {
-                                "date": dt,
-                                "average": round(walk, 2),
-                                "highest": round(walk * 1.04, 2),
-                                "lowest": round(walk * 0.96, 2),
-                                "volume": rng.randint(45, 420),
-                                "order_count": rng.randint(15, 95),
-                            }
-                        )
-                    self.db.upsert_history(hub.region_id, tid, hist_entries)
 
         self.db.replace_region_orders(10000002, [o for o in orders if o["location_id"] == 60003760])
         for hub in list(TRADE_HUBS.values())[1:]:
             self.db.replace_region_orders(
                 hub.region_id, [o for o in orders if o["location_id"] == hub.station_id]
             )
-
-        self.db.replace_patch_catalysts(
-            [
-                {
-                    "patch_title": "Patch Notes - Version 24.02 (Demo Seed)",
-                    "patch_date": today.isoformat(),
-                    "patch_url": "https://www.eveonline.com/news/t/patch-notes",
-                    "type_id": 3244,
-                    "item_name": "Imperial Navy Stasis Webifier",
-                    "sentiment": "SUPPLY COST UP (BULLISH)",
-                    "score_multiplier": 1.25,
-                    "snippet": "Increased the LP store costs of the 5-run Imperial Navy Stasis Webifier blueprint copies.",
-                },
-                {
-                    "patch_title": "Patch Notes - Version 24.02 (Demo Seed)",
-                    "patch_date": today.isoformat(),
-                    "patch_url": "https://www.eveonline.com/news/t/patch-notes",
-                    "type_id": 15895,
-                    "item_name": "Caldari Navy Warp Scrambler",
-                    "sentiment": "BUFF / META DEMAND UP",
-                    "score_multiplier": 1.20,
-                    "snippet": "Factional Warfare frigate and destroyer adjustments increasing tackle module turnover.",
-                },
-            ]
-        )
