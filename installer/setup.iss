@@ -1,8 +1,8 @@
 ; Inno Setup 6 Script for EVE Market Oracle
 ; Compiles dist\EVEMarketOracle\* into dist\EVE-Market-Oracle-Setup-1.1.0.exe
 
-#define MyAppName "EVE Market Oracle"
-#define MyAppVersion "1.3.0"
+#define MyAppName "EVE Market Oracle_v1.4"
+#define MyAppVersion "1.4.0"
 #define MyAppPublisher "En Guarde"
 #define MyAppURL "https://github.com/aj781-exe/eve-market-oracle"
 #define MyAppExeName "EVEMarketOracle.exe"

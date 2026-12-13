@@ -164,6 +164,11 @@ class MarketDatabase:
             row = self.conn.execute("SELECT 1 FROM inv_types LIMIT 1;").fetchone()
             return row is not None
 
+    def get_inv_types_count(self) -> int:
+        with self._lock:
+            row = self.conn.execute("SELECT COUNT(*) AS cnt FROM inv_types;").fetchone()
+            return int(row["cnt"]) if row else 0
+
     def upsert_inv_types(self, rows: Iterable[tuple[int, str, float, int | None]]) -> None:
         data = [(int(tid), str(name), float(vol or 1.0), grp) for tid, name, vol, grp in rows]
         if not data:
@@ -435,5 +440,12 @@ class MarketDatabase:
         with self._lock:
             try:
                 self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        with self._lock:
+            try:
+                self.conn.close()
             except Exception:
                 pass
