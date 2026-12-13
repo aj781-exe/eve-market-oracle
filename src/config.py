@@ -5,7 +5,7 @@ import shutil
 import sys
 
 APP_NAME = "EVE Market Oracle"
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.4.0"
 
 
 def get_bundle_dir() -> Path:
@@ -19,7 +19,6 @@ def get_data_dir() -> Path:
     """
     Uses a single persistent %LOCALAPPDATA%\\EVE Market Oracle\\data directory for both
     `python main.py` and `EVEMarketOracle.exe` so your last ESI sync always persists.
-    Automatically migrates an existing ./data/market_oracle.db if found.
     """
     local_app_data = os.environ.get("LOCALAPPDATA")
     base = Path(local_app_data) if local_app_data else Path.home() / "AppData" / "Local"
@@ -39,7 +38,9 @@ def get_data_dir() -> Path:
 
 BUNDLE_DIR = get_bundle_dir()
 DATA_DIR = get_data_dir()
-BUNDLED_SDE_DB_PATH = BUNDLE_DIR / "assets" / "sde_seed.db"
+ASSETS_DIR = BUNDLE_DIR / "assets"
+BUNDLED_SDE_DB_PATH = ASSETS_DIR / "sde_seed.db"
+APP_ICON_PATH = ASSETS_DIR / "app_icon.ico"
 
 ESI_BASE_URL = "https://esi.evetech.net"
 ESI_COMPATIBILITY_DATE = "2026-11-19"
@@ -50,6 +51,7 @@ CCP_SDE_TYPES_JSONL_URL = "https://sde.evetech.net/tranquility/latest/types.json
 FUZZWORK_INV_TYPES_URL = "https://www.fuzzwork.co.uk/dump/latest/invTypes.csv.bz2"
 
 EVE_PATCH_NOTES_INDEX_URL = "https://www.eveonline.com/news/t/patch-notes"
+EVE_MER_INDEX_URL = "https://www.eveonline.com/news/t/monthly-economic-report"
 EVE_BASE_WEB_URL = "https://www.eveonline.com"
 
 

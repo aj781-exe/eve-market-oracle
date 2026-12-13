@@ -1,7 +1,7 @@
 import asyncio
 import pandas as pd
-from PySide6.QtCore import Qt, QStringListModel, QThread, QTimer, Signal
-from PySide6.QtGui import QAction
+from PySide6.QtCore import Qt, QStringListModel, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -19,20 +19,24 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSpinBox,
+    QSplitter,
     QStackedWidget,
     QStatusBar,
     QTableView,
     QTabWidget,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
 
-from src.config import FeeProfile, TRADE_HUBS
+from src.config import APP_ICON_PATH, FeeProfile, TRADE_HUBS
 from src.database import MarketDatabase
 from src.esi_client import ESIMarketClient
+from src.mer_client import MonthlyEconomicReportClient
 from src.patch_scraper import PatchNotesScanner
 from src.predictor import MarketAnalyticsEngine
 from src.sde_manager import SDEManager
+from src.ui.icon_factory import build_app_icon
 from src.ui.inspector import ItemInspectorDialog
 from src.ui.settings_page import SettingsPage
 from src.ui.styles import DARK_STYLESHEET, LIGHT_STYLESHEET
@@ -71,7 +75,7 @@ class SyncWorkerThread(QThread):
     def run(self) -> None:
         try:
             asyncio.run(self._run_async())
-            self.finished_sync.emit(True, "ESI Market & Patch Notes sync complete.")
+            self.finished_sync.emit(True, "ESI Market, MER & Patch Notes sync complete.")
         except Exception as exc:
             self.finished_sync.emit(False, f"Sync failed: {exc}")
 
@@ -82,18 +86,13 @@ class SyncWorkerThread(QThread):
             partial_ready_cb=self.partial_ready.emit,
         )
         scanner = PatchNotesScanner(self.db, progress_cb=self.progress.emit)
+        mer = MonthlyEconomicReportClient(self.db, progress_cb=self.progress.emit)
 
         await esi.bootstrap_sde_if_needed()
 
-        # Run patch notes scan concurrently with ESI market sync so it adds zero latency
-        async def _scan_patches() -> list[int]:
-            try:
-                catalysts = await scanner.scan_recent_patches(max_articles=4)
-                return list({int(c["type_id"]) for c in catalysts})
-            except Exception:
-                return []
-
-        patch_task = asyncio.create_task(_scan_patches())
+        # Always check for new CCP Patch Notes links & latest EVE Monthly Economic Report on Sync ESI
+        patch_task = asyncio.create_task(scanner.scan_recent_patches(max_articles=5))
+        mer_task = asyncio.create_task(mer.sync_latest_mer())
 
         secondary_regions = [
             hub.region_id for hub in TRADE_HUBS.values() if hub.region_id != self.primary_region_id
@@ -102,18 +101,18 @@ class SyncWorkerThread(QThread):
             primary_region_id=self.primary_region_id,
             secondary_region_ids=secondary_regions,
             patch_type_ids=[],
-            max_history_items=120,
+            max_history_items=150,
         )
-        await patch_task
+        await asyncio.gather(patch_task, mer_task, return_exceptions=True)
 
 
 class SpreadsheetPage(QWidget):
     def __init__(self, subtitle: str, inspect_callback) -> None:
         super().__init__()
         self.inspect_callback = inspect_callback
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 10, 10, 10)
-        layout.setSpacing(8)
+        self.main_layout = QVBoxLayout(self)
+        self.main_layout.setContentsMargins(10, 10, 10, 10)
+        self.main_layout.setSpacing(8)
 
         toolbar = QHBoxLayout()
         info_lbl = QLabel(subtitle)
@@ -129,7 +128,7 @@ class SpreadsheetPage(QWidget):
         export_btn = QPushButton("Export CSV")
         export_btn.clicked.connect(self._export_csv)
         toolbar.addWidget(export_btn)
-        layout.addLayout(toolbar)
+        self.main_layout.addLayout(toolbar)
 
         self.model = PandasSpreadsheetModel()
         self.proxy = NumericSortFilterProxy()
@@ -150,7 +149,7 @@ class SpreadsheetPage(QWidget):
         self.search_input.textChanged.connect(self.proxy.setFilterFixedString)
         self.table.doubleClicked.connect(self._on_double_click)
         self.table.customContextMenuRequested.connect(self._on_context_menu)
-        layout.addWidget(self.table)
+        self.main_layout.addWidget(self.table)
 
     def set_theme(self, theme: str) -> None:
         self.model.set_theme(theme)
@@ -206,6 +205,96 @@ class SpreadsheetPage(QWidget):
             df.to_csv(path, index=False)
 
 
+class PatchNotesPage(SpreadsheetPage):
+    """Tab 5: Displays matched CCP Patch Notes plus a full-text snippet reader pane below the table."""
+
+    def __init__(self, subtitle: str, inspect_callback) -> None:
+        super().__init__(subtitle, inspect_callback)
+        self._current_patch_url = ""
+
+        # Allow multi-line wrapped rows so full snippets can also be read right inside the grid
+        self.table.setWordWrap(True)
+        self.table.setTextElideMode(Qt.ElideNone)
+        self.table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+
+        # Remove table from main_layout and place it inside a QSplitter above the Full Snippet Reader
+        self.main_layout.removeWidget(self.table)
+
+        splitter = QSplitter(Qt.Vertical)
+        splitter.addWidget(self.table)
+
+        reader_box = QFrame()
+        reader_box.setObjectName("KpiCard")
+        r_layout = QVBoxLayout(reader_box)
+        r_layout.setContentsMargins(10, 8, 10, 8)
+        r_layout.setSpacing(6)
+
+        hdr = QHBoxLayout()
+        self.snippet_header_lbl = QLabel("<b>Full Patch Note Entry:</b> Select any item row above to read the complete patch note text.")
+        self.snippet_header_lbl.setStyleSheet("color: #38bdf8;")
+        hdr.addWidget(self.snippet_header_lbl)
+        hdr.addStretch()
+
+        self.open_link_btn = QPushButton("Open Patch Note Link")
+        self.open_link_btn.setEnabled(False)
+        self.open_link_btn.clicked.connect(self._open_current_url)
+        hdr.addWidget(self.open_link_btn)
+        r_layout.addLayout(hdr)
+
+        self.snippet_reader = QTextBrowser()
+        self.snippet_reader.setOpenExternalLinks(True)
+        self.snippet_reader.setMinimumHeight(130)
+        r_layout.addWidget(self.snippet_reader)
+
+        splitter.addWidget(reader_box)
+        splitter.setSizes([430, 190])
+        self.main_layout.addWidget(splitter)
+
+        self.table.selectionModel().currentRowChanged.connect(self._on_row_selected)
+
+    def update_data(self, df: pd.DataFrame) -> None:
+        super().update_data(df)
+        if not df.empty:
+            self.table.setColumnWidth(0, 100)  # Patch Date
+            self.table.setColumnWidth(1, 230)  # Patch Title
+            self.table.setColumnWidth(2, 75)   # Type ID
+            self.table.setColumnWidth(3, 210)  # Item Name
+            self.table.setColumnWidth(4, 175)  # Impact
+            self.table.setColumnWidth(5, 85)   # Multiplier
+            self.table.setColumnWidth(6, 520)  # Patch Note Snippet
+            self.table.resizeRowsToContents()
+            self.table.selectRow(0)
+            self._display_row(df.iloc[0].to_dict())
+        else:
+            self._current_patch_url = ""
+            self.open_link_btn.setEnabled(False)
+            self.snippet_reader.setPlainText("No patch note entries cached yet. Click 'Sync ESI' to scan CCP patch notes.")
+
+    def _on_row_selected(self, current, _previous) -> None:
+        row = self._get_row_dict(current)
+        if row:
+            self._display_row(row)
+
+    def _display_row(self, row: dict) -> None:
+        item_name = str(row.get("Item Name", ""))
+        patch_title = str(row.get("Patch Title", ""))
+        patch_date = str(row.get("Patch Date", ""))
+        impact = str(row.get("Impact", ""))
+        snippet = str(row.get("Patch Note Snippet", ""))
+        url = str(row.get("Patch URL", ""))
+
+        self._current_patch_url = url
+        self.open_link_btn.setEnabled(bool(url))
+        self.snippet_header_lbl.setText(
+            f"<b>{item_name}</b> &nbsp;|&nbsp; {patch_title} ({patch_date}) &nbsp;|&nbsp; <i>{impact}</i>"
+        )
+        self.snippet_reader.setPlainText(snippet)
+
+    def _open_current_url(self) -> None:
+        if self._current_patch_url:
+            QDesktopServices.openUrl(QUrl(self._current_patch_url))
+
+
 class MainWindow(QMainWindow):
     def __init__(self, db: MarketDatabase) -> None:
         super().__init__()
@@ -217,7 +306,6 @@ class MainWindow(QMainWindow):
         self._name_to_id: dict[str, int] = {}
         self._syncing_controls = False
 
-        # Debounce timer so rapid input adjustments never stall the UI thread
         self._recompute_timer = QTimer(self)
         self._recompute_timer.setSingleShot(True)
         self._recompute_timer.setInterval(200)
@@ -226,6 +314,7 @@ class MainWindow(QMainWindow):
         self._load_saved_preferences()
 
         self.setWindowTitle("EVE Market Oracle — ESI Predictive Trading & Market Workbench")
+        self.setWindowIcon(build_app_icon(APP_ICON_PATH))
         self.resize(1480, 880)
 
         central = QWidget()
@@ -234,7 +323,7 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # Row 1: Top Control Bar (Cogwheel on Top-Left, Hub, Granular Skill + Level, Typed Standings, Sync ESI)
+        # Row 1: Top Control Bar
         top_bar = QFrame()
         top_bar.setObjectName("TopBar")
         top_layout = QHBoxLayout(top_bar)
@@ -259,7 +348,6 @@ class MainWindow(QMainWindow):
         self.hub_combo.currentIndexChanged.connect(self.recompute_analytics)
         top_layout.addWidget(self.hub_combo)
 
-        # Granular Skill Selector + Level Selector (0-5)
         top_layout.addWidget(QLabel("Skill:"))
         self.skill_select_combo = QComboBox()
         self.skill_select_combo.addItems(["Accounting", "Broker Relations", "Adv. Broker Relations"])
@@ -274,7 +362,6 @@ class MainWindow(QMainWindow):
         self.skill_level_spin.valueChanged.connect(self._on_skill_level_changed)
         top_layout.addWidget(self.skill_level_spin)
 
-        # Directly Typed Faction & Corp Standings
         top_layout.addWidget(QLabel("Faction:"))
         self.faction_input = QDoubleSpinBox()
         self.faction_input.setRange(-10.0, 10.0)
@@ -341,7 +428,6 @@ class MainWindow(QMainWindow):
         self.horizon_spin.valueChanged.connect(self._on_horizon_changed)
         s_layout.addWidget(self.horizon_spin)
 
-        # Prevent keystroke-by-keystroke firing while typing into numeric spin boxes
         for spin in (self.skill_level_spin, self.faction_input, self.corp_input, self.horizon_spin):
             spin.setKeyboardTracking(False)
 
@@ -359,18 +445,23 @@ class MainWindow(QMainWindow):
         wb_layout.setContentsMargins(0, 0, 0, 0)
         wb_layout.setSpacing(0)
 
-        # KPI Strip
+        # KPI Strip (4 Cards: Top Risk-Adj ISK/Day, Best Margins, Best Profit / Time-to-Profit, Top Regional Haul Batch)
         kpi_wrap = QWidget()
         kpi_layout = QHBoxLayout(kpi_wrap)
         kpi_layout.setContentsMargins(14, 10, 14, 6)
         kpi_layout.setSpacing(12)
 
         self.kpi_top_opp = self._make_kpi_card("Top Risk-Adj ISK / Day", "—")
-        self.kpi_best_swing = self._make_kpi_card("Top Swing ROI & Time-to-Profit", "—")
+        self.kpi_best_margins = self._make_kpi_card("Best Margins", "—")
+        self.kpi_best_profit_ttp = self._make_kpi_card("Best Profit / Time-to-Profit", "—")
         self.kpi_best_haul = self._make_kpi_card("Top Regional Haul Batch", "—")
-        self.kpi_patch_hits = self._make_kpi_card("Active Patch Note Catalysts", "0")
 
-        for card, _ in (self.kpi_top_opp, self.kpi_best_swing, self.kpi_best_haul, self.kpi_patch_hits):
+        for card, _ in (
+            self.kpi_top_opp,
+            self.kpi_best_margins,
+            self.kpi_best_profit_ttp,
+            self.kpi_best_haul,
+        ):
             kpi_layout.addWidget(card)
         wb_layout.addWidget(kpi_wrap)
 
@@ -382,7 +473,7 @@ class MainWindow(QMainWindow):
             self.open_inspector,
         )
         self.page_trends = SpreadsheetPage(
-            "Trend & Swing Predictor: Mean-reversion half-life, Bollinger Z-Scores, Sell Prob % & Patch catalysts.",
+            "Undervalued Trend Predictor: Multi-horizon (365d/90d/30d/7d) Ridge regression + EVE Monthly Economic Report ISK adjustment.",
             self.open_inspector,
         )
         self.page_hauling = SpreadsheetPage(
@@ -393,8 +484,8 @@ class MainWindow(QMainWindow):
             "Market Hub Metrics: Live orderbook depth and buy/sell liquidity ratios across major New Eden trade hubs.",
             self.open_inspector,
         )
-        self.page_patches = SpreadsheetPage(
-            "Patch Notes Catalysts: Item & module changes parsed from official CCP patch notes.",
+        self.page_patches = PatchNotesPage(
+            "Patch Notes: Checked automatically on every Sync ESI press. Select any row to read the full patch note entry.",
             self.open_inspector,
         )
 
@@ -402,7 +493,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.page_trends, "2. Trend & Swing Predictor")
         self.tabs.addTab(self.page_hauling, "3. Regional Arbitrage (Hauling)")
         self.tabs.addTab(self.page_hubs, "4. Market Hub Metrics")
-        self.tabs.addTab(self.page_patches, "5. Patch Notes Catalysts")
+        self.tabs.addTab(self.page_patches, "5. Patch Notes")
 
         tab_container = QWidget()
         tab_v = QVBoxLayout(tab_container)
@@ -440,18 +531,15 @@ class MainWindow(QMainWindow):
         self.recompute_analytics()
         self._refresh_search_completer()
 
-        # Check for built-in SDE seed & remote SDE version update automatically on launch
         self._start_startup_sde_check()
 
-        # Show persisted ESI sync status and auto-sync if no live ESI data has been cached yet
         if self.db.get_meta("has_live_esi_data", "0") == "1":
             last_sync = self.db.get_meta("last_esi_sync_utc", "Unknown")
             self.status_bar.showMessage(
                 f"Loaded persisted ESI market snapshot (Last synced: {last_sync}). Click 'Sync ESI' to refresh."
             )
         else:
-            self.status_bar.showMessage("Initial demo dataset loaded — starting first live ESI sync...")
-            self.start_live_sync()
+            self.status_bar.showMessage("Initial demo dataset loaded — click 'Sync ESI' to fetch live New Eden prices.")
 
     def _load_saved_preferences(self) -> None:
         self.current_theme = self.db.get_meta("theme", "Dark") or "Dark"
@@ -479,12 +567,10 @@ class MainWindow(QMainWindow):
         self.db.set_meta("horizon_days", str(self.horizon_spin.value()))
 
     def _start_startup_sde_check(self) -> None:
-        # Import bundled SDE database synchronously if present (takes <0.2s) so Search works immediately
         sde_local = SDEManager(self.db)
         if sde_local.import_bundled_seed_if_available():
             self._refresh_search_completer()
 
-        # Check CCP's remote SDE version in background without blocking the UI
         self.sde_thread = SdeStartupWorker(self.db)
         self.sde_thread.status.connect(self.status_bar.showMessage)
         self.sde_thread.catalog_updated.connect(self._on_sde_catalog_updated)
@@ -626,6 +712,17 @@ class MainWindow(QMainWindow):
                 f"No EVE item matching '{query}' was found in the local SDE database.",
             )
 
+    @staticmethod
+    def _format_isk_compact(val: float) -> str:
+        abs_v = abs(val)
+        if abs_v >= 1_000_000_000:
+            return f"{val / 1_000_000_000:,.2f}B"
+        if abs_v >= 1_000_000:
+            return f"{val / 1_000_000:,.1f}M"
+        if abs_v >= 1_000:
+            return f"{val / 1_000:,.1f}K"
+        return f"{val:,.0f}"
+
     def recompute_analytics(self) -> None:
         hub = self._current_hub()
         horizon = self.horizon_spin.value()
@@ -644,31 +741,40 @@ class MainWindow(QMainWindow):
         self.page_hubs.update_data(views["hubs"])
         self.page_patches.update_data(views["patches"])
 
-        if not views["margin"].empty:
-            top_m = views["margin"].iloc[0]
+        m_df = views["margin"]
+        if not m_df.empty:
+            # 1. Top Risk-Adj ISK / Day
+            top_m = m_df.iloc[0]
             self.kpi_top_opp[1].setText(
-                f"{top_m['Item Name'][:21]} ({top_m['Risk-Adj ISK / Day']/1e6:,.1f}M/d | {top_m['Time-to-Profit (Days)']}d)"
+                f"{top_m['Item Name'][:20]} ({self._format_isk_compact(top_m['Risk-Adj ISK / Day'])}/d | {top_m['Time-to-Profit (Days)']}d)"
+            )
+
+            # 2. Best Margins (highest Net Margin % among liquid items)
+            best_margin_row = m_df.sort_values(by="Net Margin %", ascending=False).iloc[0]
+            self.kpi_best_margins[1].setText(
+                f"{best_margin_row['Item Name'][:20]} ({best_margin_row['Net Margin %']:.1f}% | {self._format_isk_compact(best_margin_row['Net Profit / Unit'])}/u)"
+            )
+
+            # 3. Best Profit / Time-to-Profit (fastest high-profit velocity)
+            ttp_safe = m_df["Time-to-Profit (Days)"].clip(lower=0.25)
+            velocity_score = m_df["Risk-Adj ISK / Day"] / ttp_safe
+            best_vel_row = m_df.iloc[int(velocity_score.idxmax())]
+            self.kpi_best_profit_ttp[1].setText(
+                f"{best_vel_row['Item Name'][:20]} ({self._format_isk_compact(best_vel_row['Risk-Adj ISK / Day'])}/d in {best_vel_row['Time-to-Profit (Days)']}d)"
             )
         else:
             self.kpi_top_opp[1].setText("—")
+            self.kpi_best_margins[1].setText("—")
+            self.kpi_best_profit_ttp[1].setText("—")
 
-        if not views["trends"].empty:
-            top_t = views["trends"].iloc[0]
-            self.kpi_best_swing[1].setText(
-                f"{top_t['Item Name'][:21]} (+{top_t['Expected Net ROI %']:.1f}% | {top_t['Time-to-Profit (Days)']}d)"
-            )
-        else:
-            self.kpi_best_swing[1].setText("—")
-
+        # 4. Top Regional Haul Batch
         if not views["hauling"].empty:
             top_h = views["hauling"].iloc[0]
             self.kpi_best_haul[1].setText(
-                f"{top_h['Item Name'][:18]} -> {top_h['Destination Hub']} ({top_h['Batch Profit (ISK)']/1e6:,.1f}M | {top_h['Time-to-Profit (Days)']}d)"
+                f"{top_h['Item Name'][:18]} -> {top_h['Destination Hub']} ({self._format_isk_compact(top_h['Batch Profit (ISK)'])} | {top_h['Time-to-Profit (Days)']}d)"
             )
         else:
             self.kpi_best_haul[1].setText("—")
-
-        self.kpi_patch_hits[1].setText(f"{len(views['patches'])} Matched Items")
 
     def start_live_sync(self) -> None:
         if self.sync_thread and self.sync_thread.isRunning():
@@ -693,7 +799,9 @@ class MainWindow(QMainWindow):
             self.db.checkpoint()
             MarketAnalyticsEngine.invalidate_cache()
             last_sync = self.db.get_meta("last_esi_sync_utc", "Just now")
-            self.status_bar.showMessage(f"{msg} Saved to disk ({last_sync}).")
+            patch_title = self.db.get_meta("latest_patch_note_title", "")
+            patch_note_info = f" | Patch: {patch_title[:38]}" if patch_title else ""
+            self.status_bar.showMessage(f"{msg} Saved ({last_sync}){patch_note_info}")
             self._refresh_search_completer()
             self.recompute_analytics()
         else:
