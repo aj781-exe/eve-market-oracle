@@ -1,0 +1,1 @@
+"""EVE Market Oracle core package."""

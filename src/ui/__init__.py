@@ -1,0 +1,1 @@
+"""PySide6 UI package for EVE Market Oracle."""
