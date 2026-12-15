@@ -18,14 +18,12 @@ note scanning in a single windowed interface.
   estimated order-relist drag, ranked by Risk-Adjusted ISK / Day.
 
 * Tab 2 - Trend & Swing Predictor:
-  Uses 30-day Bollinger Z-scores, 7d/21d Exponential Moving Averages (EMA),
-  and Ornstein-Uhlenbeck AR(1) mean-reversion half-life estimates to flag dip
-  buys, momentum breakouts, overbought exits, and patch-driven opportunities.
+  Uses a multiple regression algorithm with capacity to identify items which are potentially trading below a 'fair market price' 
 
 * Tab 3 - Regional Arbitrage (Hauling):
   Compares lowest sell prices from your selected source hub against Jita,
   Amarr, Dodixie, Rens, and Hek, computing net ROI %, ISK/m3 cargo density,
-  and destination sell-through times.
+  and destination sell-through times. Also lists items with prospective sell-to-buy-order profit
 
 * Tab 4 - Market Hub Metrics:
   Summarizes active buy/sell order counts, unique listed items, total ISK
